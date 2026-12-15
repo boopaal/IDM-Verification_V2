@@ -33,7 +33,29 @@ CASA_XLSX = Path(
 )
 
 
+LOAN_TRANCHE_XLSX = ROOT / "Service Interface Data Mapping_Account Summary Loan Tranche Account V 1.0.1.xlsx"
+
+
 class TestIDMEngine(unittest.TestCase):
+    def test_spec_reader_loan_tranche_gateway_vs_generic(self) -> None:
+        if not LOAN_TRANCHE_XLSX.exists():
+            self.skipTest(f"Sample workbook not found: {LOAN_TRANCHE_XLSX}")
+
+        gw = load_idm_workbook(LOAN_TRANCHE_XLSX, band_choice="AUTO")
+        self.assertEqual(gw.band_used, "GATEWAY TRANSLATOR LAYER")
+        self.assertEqual(gw.endpoint, "/V6.0/AccountSummary/LoanTrancheAcct")
+        self.assertEqual(gw.service_name, "AccountSummary LoanTrancheAc")
+        gw_keys = set(json.loads(gw.sample_request).keys())
+        self.assertIn("mainAcctNo", gw_keys)
+        self.assertIn("nonFinSvcHeaderInfo", gw_keys)
+        self.assertTrue(any(r.path == "$.nonFinSvcHeaderInfo.bankId" for r in gw.input_rules))
+
+        gen = load_idm_workbook(LOAN_TRANCHE_XLSX, band_choice="GENERIC")
+        self.assertEqual(gen.band_used, "ESB GENERIC PARAMETER")
+        self.assertEqual(gen.endpoint, "/AccountSummaryLoanTrancheAccount/V1.0/")
+        gen_keys = set(json.loads(gen.sample_request).keys())
+        self.assertIn("mainAccountNumber", gen_keys)
+        self.assertIn("system", gen_keys)
     def test_spec_reader_account_inquiry_generic_and_gateway(self) -> None:
         if not ACC_INQ_XLSX.exists():
             self.skipTest(f"Sample workbook not found: {ACC_INQ_XLSX}")

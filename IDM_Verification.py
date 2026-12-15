@@ -304,6 +304,18 @@ def render_live_execution_monitor() -> None:
         st.rerun()
 
 
+def _sync_bundle_state(sig: str, new_bundle: SpecBundle) -> None:
+    """Update session state and bound editor widget keys whenever source/sheet/band changes."""
+    hdr_json = json.dumps(new_bundle.sample_headers, indent=2)
+    st.session_state["source_sig"] = sig
+    st.session_state["bundle"] = new_bundle
+    st.session_state["base_headers_text"] = hdr_json
+    st.session_state["hdr_editor"] = hdr_json
+    st.session_state["base_body_text"] = new_bundle.sample_request
+    st.session_state["body_editor"] = new_bundle.sample_request
+    st.session_state["results"] = []
+
+
 st.set_page_config(page_title="IDM Verification V2", layout="wide")
 st.title("🧪 IDM Verification V2 — QA API Test Generator & Inspector")
 st.caption(
@@ -329,14 +341,27 @@ with st.sidebar:
         idm_file = st.file_uploader("Upload Excel IDM (.xlsx / .xlsm)", type=["xlsx", "xlsm"])
         if idm_file is not None:
             file_sig = f"xlsx:{idm_file.name}:{idm_file.size}"
-            band_choice = st.selectbox("Spec Layer Band:", ["AUTO", "GENERIC", "GATEWAY"])
-            probe = load_idm_workbook(idm_file, band_choice=band_choice, source_name=idm_file.name)
+            probe = load_idm_workbook(idm_file, band_choice="AUTO", source_name=idm_file.name)
             sheet_idx = (
                 probe.available_sheets.index(probe.sheet_name)
                 if probe.sheet_name in probe.available_sheets
                 else 0
             )
             chosen_sheet = st.selectbox("Worksheet:", probe.available_sheets, index=sheet_idx)
+            # Re-probe chosen sheet so band picker shows the exact bands available on that sheet
+            sheet_probe = load_idm_workbook(
+                idm_file, sheet_name=chosen_sheet, band_choice="AUTO", source_name=idm_file.name
+            )
+            band_options = sheet_probe.available_bands or ["GATEWAY", "GENERIC"]
+            band_labels = {
+                "GATEWAY": "GATEWAY (Translator / Existing)",
+                "GENERIC": "GENERIC (ESB Orchestrator)",
+            }
+            band_choice = st.selectbox(
+                "Spec Layer Band:",
+                options=band_options,
+                format_func=lambda b: band_labels.get(b, b),
+            )
             full_sig = f"{file_sig}:{band_choice}:{chosen_sheet}"
 
             if st.session_state.get("source_sig") != full_sig:
@@ -346,11 +371,7 @@ with st.sidebar:
                     band_choice=band_choice,
                     source_name=idm_file.name,
                 )
-                st.session_state["source_sig"] = full_sig
-                st.session_state["bundle"] = bundle
-                st.session_state["base_headers_text"] = json.dumps(bundle.sample_headers, indent=2)
-                st.session_state["base_body_text"] = bundle.sample_request
-                st.session_state["results"] = []
+                _sync_bundle_state(full_sig, bundle)
             else:
                 bundle = st.session_state.get("bundle")
 
@@ -363,11 +384,7 @@ with st.sidebar:
         if st.button("🔍 Parse JSON into Test Rules", type="primary", use_container_width=True):
             try:
                 bundle = analyze_raw_json(raw_json_text)
-                st.session_state["source_sig"] = f"json:{hash(raw_json_text)}"
-                st.session_state["bundle"] = bundle
-                st.session_state["base_headers_text"] = json.dumps(bundle.sample_headers, indent=2)
-                st.session_state["base_body_text"] = bundle.sample_request
-                st.session_state["results"] = []
+                _sync_bundle_state(f"json:{hash(raw_json_text)}", bundle)
                 st.success(f"Extracted {len(bundle.input_rules)} fields from JSON.")
             except Exception as exc:
                 st.error(f"Invalid JSON: {exc}")
@@ -382,11 +399,7 @@ with st.sidebar:
         if st.button("🔍 Parse XML into Test Rules", type="primary", use_container_width=True):
             try:
                 bundle = analyze_raw_xml(raw_xml_text)
-                st.session_state["source_sig"] = f"xml:{hash(raw_xml_text)}"
-                st.session_state["bundle"] = bundle
-                st.session_state["base_headers_text"] = json.dumps(bundle.sample_headers, indent=2)
-                st.session_state["base_body_text"] = bundle.sample_request
-                st.session_state["results"] = []
+                _sync_bundle_state(f"xml:{hash(raw_xml_text)}", bundle)
                 st.success(f"Extracted {len(bundle.input_rules)} fields from XML.")
             except Exception as exc:
                 st.error(f"Invalid XML: {exc}")
@@ -474,11 +487,13 @@ tab_rules, tab_preview, tab_results = st.tabs(
 # TAB 1: Rules & Base Payload
 # --------------------------------------------------------------------------- #
 with tab_rules:
+    st.session_state.setdefault("hdr_editor", json.dumps(bundle.sample_headers, indent=2))
+    st.session_state.setdefault("body_editor", bundle.sample_request)
+
     c_hdr, c_body = st.columns(2)
     with c_hdr:
         base_headers_text = st.text_area(
             "Base Request Headers (JSON):",
-            value=st.session_state.get("base_headers_text", json.dumps(bundle.sample_headers, indent=2)),
             height=190,
             key="hdr_editor",
         )
@@ -490,17 +505,18 @@ with tab_rules:
             if bundle.format_mode == "JSON" and st.button("✨ Auto-Synthesize JSON from Spec"):
                 synth = synthesize_json_from_rules(bundle.input_rules, bundle.lov_catalog)
                 st.session_state["base_body_text"] = synth
+                st.session_state["body_editor"] = synth
                 st.rerun()
         with btn_row2:
             if st.button(f"🧹 Format {bundle.format_mode}"):
-                raw_cur = st.session_state.get("base_body_text", "")
+                raw_cur = st.session_state.get("body_editor", "")
                 formatted, _ = pretty_body(raw_cur)
                 st.session_state["base_body_text"] = formatted
+                st.session_state["body_editor"] = formatted
                 st.rerun()
 
         base_body_text = st.text_area(
             f"Base Request Payload ({bundle.format_mode}):",
-            value=st.session_state.get("base_body_text", bundle.sample_request),
             height=190,
             key="body_editor",
         )

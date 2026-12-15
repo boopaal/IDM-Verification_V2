@@ -56,18 +56,26 @@ def _http_call(
     ssl_verify: bool | str,
 ) -> tuple[int, dict[str, str], str]:
     """Perform HTTP request via requests (if available) or urllib.request."""
+    clean_headers = {str(k).strip(): str(v).strip() for k, v in headers.items()}
+    if not any(k.lower() == "user-agent" for k in clean_headers):
+        clean_headers["User-Agent"] = "IDM-Verification/2.0"
+    if not any(k.lower() == "accept" for k in clean_headers):
+        clean_headers["Accept"] = "*/*"
+
     if HAS_REQUESTS:
         if ssl_verify is False:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        resp = requests.request(
-            method=method,
-            url=url,
-            headers=headers,
-            data=body.encode("utf-8"),
-            timeout=timeout_sec,
-            verify=ssl_verify,
-        )
-        return resp.status_code, dict(resp.headers), resp.text
+        with requests.Session() as sess:
+            sess.trust_env = False
+            resp = sess.request(
+                method=method,
+                url=url,
+                headers=clean_headers,
+                data=body.encode("utf-8"),
+                timeout=timeout_sec,
+                verify=ssl_verify,
+            )
+            return resp.status_code, dict(resp.headers), resp.text
 
     ctx = ssl.create_default_context()
     if ssl_verify is False:
@@ -79,7 +87,7 @@ def _http_call(
     req = urllib.request.Request(
         url=url,
         data=body.encode("utf-8") if method.upper() != "GET" else None,
-        headers=headers,
+        headers=clean_headers,
         method=method.upper(),
     )
     try:

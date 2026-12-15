@@ -253,14 +253,32 @@ def _read_sample_payloads(wb: openpyxl.Workbook, bundle: SpecBundle, prefer_gate
         ws = wb["Sample Req Res Payload"]
         headers = [_txt(ws.cell(1, c).value) for c in range(1, ws.max_column + 1)]
         row2 = [ws.cell(2, c).value for c in range(1, ws.max_column + 1)]
-        col_map = {_norm(h): row2[idx] for idx, h in enumerate(headers) if h and idx < len(row2)}
+        col_map: dict[str, Any] = {}
+        extra_service_name = ""
+        for idx, h in enumerate(headers):
+            if not h or idx >= len(row2):
+                continue
+            key = _norm(h)
+            val = row2[idx]
+            if key in col_map:
+                # Some workbooks accidentally duplicate 'To Be Endpoints' header for the Service Name column
+                if key in ("tobeendpoints", "tobeenpoints") and not extra_service_name:
+                    v_txt = _txt(val)
+                    if v_txt and not v_txt.startswith("/") and not v_txt.startswith("http"):
+                        extra_service_name = v_txt
+                continue
+            col_map[key] = val
 
-        bundle.endpoint = _txt(col_map.get("tobeendpoints") or col_map.get("tobeenpoints") or "")
-        bundle.existing_endpoint = _txt(col_map.get("existingendpoints") or "")
-        if not bundle.endpoint:
-            bundle.endpoint = bundle.existing_endpoint
+        to_be_ep = _txt(col_map.get("tobeendpoints") or col_map.get("tobeenpoints") or "")
+        existing_ep = _txt(col_map.get("existingendpoints") or "")
+        bundle.existing_endpoint = existing_ep
+        if prefer_gateway:
+            bundle.endpoint = existing_ep or to_be_ep
+        else:
+            bundle.endpoint = to_be_ep or existing_ep
+
         if not bundle.service_name:
-            bundle.service_name = _txt(col_map.get("servicename") or "")
+            bundle.service_name = _txt(col_map.get("servicename") or "") or extra_service_name
         bundle.proc_code = _txt(col_map.get("procode") or col_map.get("proccode") or "")
 
         req_gen = _clean_payload_str(col_map.get("requestgenericspecpayload", ""))
@@ -419,15 +437,17 @@ def load_idm_workbook(
             return bundle
 
         avail_bands: list[str] = []
-        if band_info["generic_col"] is not None:
-            avail_bands.append("GENERIC")
         if band_info["gateway_col"] is not None:
             avail_bands.append("GATEWAY")
+        if band_info["generic_col"] is not None:
+            avail_bands.append("GENERIC")
         bundle.available_bands = avail_bands
 
         use_gateway = (
             band_choice == "GATEWAY" and band_info["gateway_col"] is not None
-        ) or (band_choice == "AUTO" and band_info["generic_col"] is None)
+        ) or (
+            band_choice == "AUTO" and band_info["gateway_col"] is not None
+        )
 
         if use_gateway:
             band_col = band_info["gateway_col"]
@@ -459,7 +479,7 @@ def load_idm_workbook(
             "lov_id": _column_index(captions, band_col, "LOV ID"),
             "description": _column_index(captions, band_col, "Description", "Remarks", "Remaks"),
             "example": _column_index(captions, band_col, "Example"),
-            "definition": _column_index(captions, band_col, "Definition", "Definitions"),
+            "definition": _column_index(captions, band_col, "Definition", "Definitions", "Defenition", "Defenitions"),
         }
 
         bundle.lov_catalog = _read_lov_catalog(wb)
