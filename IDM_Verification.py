@@ -10,20 +10,59 @@ import xml.dom.minidom as minidom
 import pandas as pd
 import streamlit as st
 
-from idm_engine.exporter import build_excel_report
+from idm_engine.exporter import build_excel_report, build_report_filename
 from idm_engine.generator import (
     AVAILABLE_SCENARIO_CATEGORIES,
     build_curl_command,
     build_mutated_request,
     expand_test_cases,
+    generate_request_id,
     get_cimb_timestamp,
 )
 from idm_engine.json_analyzer import analyze_raw_json
-from idm_engine.models import ExecutionResult, FieldRule, SpecBundle, TestCaseSpec
-from idm_engine.runner import execute_batch, execute_single_test
+from idm_engine.models import (
+    DATA_TYPE_OPTIONS,
+    LOCATION_OPTIONS,
+    MANDATORY_OPTIONS,
+    REGEX_PRESETS,
+    ExecutionResult,
+    FieldRule,
+    RequestIdConfig,
+    SpecBundle,
+    TestCaseSpec,
+    preset_name_for_pattern,
+)
+from idm_engine.runner import RunJob, execute_single_test
 from idm_engine.spec_reader import load_idm_workbook, synthesize_json_from_rules
+from idm_engine.xml_analyzer import analyze_raw_xml
 
 PRESETS_PATH = Path(__file__).with_name("presets.json")
+
+DEFAULT_RAW_JSON = (
+    '{\n'
+    '  "system": {\n'
+    '    "retrievalReferenceNumber": "032806025975",\n'
+    '    "terminalId": "00009441"\n'
+    '  },\n'
+    '  "accountNumber": "4568781099002868"\n'
+    '}'
+)
+
+DEFAULT_RAW_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<CIMB_AcctSummSvc>\n'
+    '  <CIMB_SignonRq>\n'
+    '    <CIMB_ConsumerId>OCTO</CIMB_ConsumerId>\n'
+    '    <CIMB_ConsumerPasswd>SECRET</CIMB_ConsumerPasswd>\n'
+    '    <CIMB_ServiceName>AccountSummaryCASA</CIMB_ServiceName>\n'
+    '  </CIMB_SignonRq>\n'
+    '  <CIMB_AcctSummRq>\n'
+    '    <CIMB_RqUID>QA-XML-001</CIMB_RqUID>\n'
+    '    <AcctType>CDA</AcctType>\n'
+    '    <CustPermId>0000000001234567890</CustPermId>\n'
+    '  </CIMB_AcctSummRq>\n'
+    '</CIMB_AcctSummSvc>'
+)
 
 
 def load_presets() -> dict[str, dict[str, Any]]:
@@ -69,6 +108,7 @@ def rules_to_df(rules: list[FieldRule]) -> pd.DataFrame:
                 "M/O": r.mandatory,
                 "Min Len": r.min_length if r.min_length is not None else 0,
                 "Max Len": r.max_length if r.max_length is not None else 0,
+                "Regex Preset": preset_name_for_pattern(r.pattern),
                 "Pattern": r.pattern,
                 "LOV ID": r.lov_id,
                 "Example": r.example,
@@ -90,7 +130,21 @@ def apply_df_edits_to_rules(rules: list[FieldRule], edited_df: pd.DataFrame) -> 
             max_v = int(row["Max Len"]) if pd.notna(row["Max Len"]) and int(row["Max Len"]) > 0 else None
             r.min_length = min_v
             r.max_length = max_v
-            r.pattern = str(row["Pattern"] or "").strip()
+
+            prev_preset = preset_name_for_pattern(r.pattern)
+            chosen_preset = str(row.get("Regex Preset") or "None").strip()
+            raw_pattern = str(row.get("Pattern") or "").strip()
+
+            if chosen_preset != prev_preset:
+                if chosen_preset == "None":
+                    r.pattern = ""
+                elif chosen_preset == "Custom":
+                    r.pattern = raw_pattern
+                else:
+                    r.pattern = REGEX_PRESETS.get(chosen_preset, raw_pattern)
+            else:
+                r.pattern = raw_pattern
+
             r.lov_id = str(row["LOV ID"] or "").strip()
         updated.append(r)
     return updated
@@ -127,24 +181,146 @@ def apply_df_edits_to_cases(cases: list[TestCaseSpec], edited_df: pd.DataFrame) 
     return cases
 
 
+def start_background_run(
+    cases_to_run: list[TestCaseSpec],
+    target_url: str,
+    http_method: str,
+    base_headers: dict[str, str],
+    base_body: str,
+    bundle: SpecBundle,
+    timeout_sec: int,
+    ssl_verify: bool | str,
+    dry_run: bool,
+    request_id_cfg: RequestIdConfig,
+    concurrency: int,
+    merge_base: list[ExecutionResult] | None = None,
+) -> None:
+    active_cases = [c for c in cases_to_run if c.include]
+    job = RunJob(total=len(active_cases), merge_base=merge_base)
+    job.start(
+        test_cases=active_cases,
+        target_url=target_url,
+        http_method=http_method,
+        base_headers=base_headers,
+        base_body=base_body,
+        input_rules=bundle.input_rules,
+        output_rules=bundle.output_rules,
+        format_mode=bundle.format_mode,
+        timeout_sec=timeout_sec,
+        ssl_verify=ssl_verify,
+        dry_run=dry_run,
+        request_id_cfg=request_id_cfg,
+        concurrency=concurrency,
+    )
+    st.session_state["active_job"] = job
+
+
+@st.dialog("Confirm Test Execution")
+def confirm_run_dialog(
+    cases_to_run: list[TestCaseSpec],
+    target_url: str,
+    http_method: str,
+    base_headers: dict[str, str],
+    base_body: str,
+    bundle: SpecBundle,
+    timeout_sec: int,
+    ssl_verify: bool | str,
+    dry_run: bool,
+    request_id_cfg: RequestIdConfig,
+    concurrency: int,
+    merge_base: list[ExecutionResult] | None = None,
+) -> None:
+    active_count = sum(1 for c in cases_to_run if c.include)
+    mode_badge = "🧪 DRY-RUN (Simulated)" if dry_run else "🌐 LIVE ENDPOINT HIT"
+    st.markdown(f"**Mode:** {mode_badge}")
+    st.markdown(f"**Target:** `{http_method}` `{target_url}`")
+    st.markdown(f"**Cases to Execute:** **{active_count}** ({bundle.format_mode})")
+    st.markdown(f"**Request-ID Sample:** `{generate_request_id(request_id_cfg) or '(empty)'}`")
+    if not dry_run:
+        st.warning("This will send live HTTP requests to the target endpoint.")
+
+    c_ok, c_cancel = st.columns(2)
+    with c_ok:
+        if st.button("✅ Confirm & Start", type="primary", use_container_width=True):
+            start_background_run(
+                cases_to_run=cases_to_run,
+                target_url=target_url,
+                http_method=http_method,
+                base_headers=base_headers,
+                base_body=base_body,
+                bundle=bundle,
+                timeout_sec=timeout_sec,
+                ssl_verify=ssl_verify,
+                dry_run=dry_run,
+                request_id_cfg=request_id_cfg,
+                concurrency=concurrency,
+                merge_base=merge_base,
+            )
+            st.rerun()
+    with c_cancel:
+        if st.button("Cancel", use_container_width=True):
+            st.rerun()
+
+
+@st.fragment(run_every="0.5s")
+def render_live_execution_monitor() -> None:
+    job: RunJob | None = st.session_state.get("active_job")
+    if job is None:
+        return
+
+    snap = job.snapshot()
+    total = max(snap["total"], 1)
+    done_cnt = snap["completed"]
+
+    if not snap["done"]:
+        with st.container(border=True):
+            col_info, col_stop = st.columns([3.5, 1])
+            with col_info:
+                st.markdown(
+                    f"### ⏳ Executing Test Cases: **{done_cnt} / {snap['total']}** "
+                    f"(✅ {snap['passed']} | ❌ {snap['failed']})"
+                )
+                st.progress(min(done_cnt / total, 1.0))
+            with col_stop:
+                st.write("")
+                if st.button("🛑 Force Cancel", type="primary", use_container_width=True):
+                    job.cancel()
+                    st.warning("Cancelling remaining requests...")
+    else:
+        st.session_state["results"] = snap["results"]
+        if snap["error"]:
+            st.session_state["last_run_banner"] = ("error", f"Execution error: {snap['error']}")
+        elif snap["cancelled"]:
+            st.session_state["last_run_banner"] = (
+                "warning",
+                f"Execution cancelled at {done_cnt}/{snap['total']} cases. Partial results saved in Tab 3.",
+            )
+        else:
+            st.session_state["last_run_banner"] = (
+                "success",
+                f"Completed {len(snap['results'])} test cases! Open Tab 3️⃣ Execution Results & Inspector.",
+            )
+        st.session_state["active_job"] = None
+        st.rerun()
+
+
 st.set_page_config(page_title="IDM Verification V2", layout="wide")
 st.title("🧪 IDM Verification V2 — QA API Test Generator & Inspector")
 st.caption(
-    "Generate positive & negative test cases from IDM Excel workbooks (Generic or Gateway) "
-    "or raw Request JSON, execute concurrently, and inspect requests, diffs, responses, and schemas in-app."
+    "Generate positive & negative test cases from IDM Excel workbooks (Generic or Gateway), "
+    "Raw Request JSON, or Raw Request XML, execute with live cancellation, and inspect responses in-app."
 )
 
 presets = load_presets()
 
 # =========================================================================== #
-# SIDEBAR: Input Source, Environment & Headers
+# SIDEBAR: Input Source, Endpoint, Auth & Advanced Options
 # =========================================================================== #
 with st.sidebar:
     st.header("1. Input Source")
     input_mode = st.radio(
         "Source Type:",
-        ["IDM Excel (.xlsx)", "Raw Request JSON"],
-        horizontal=True,
+        ["IDM Excel (.xlsx)", "Raw Request JSON", "Raw Request XML"],
     )
 
     bundle: SpecBundle | None = None
@@ -154,7 +330,6 @@ with st.sidebar:
         if idm_file is not None:
             file_sig = f"xlsx:{idm_file.name}:{idm_file.size}"
             band_choice = st.selectbox("Spec Layer Band:", ["AUTO", "GENERIC", "GATEWAY"])
-            # Initial load to discover sheet list
             probe = load_idm_workbook(idm_file, band_choice=band_choice, source_name=idm_file.name)
             sheet_idx = (
                 probe.available_sheets.index(probe.sheet_name)
@@ -178,12 +353,10 @@ with st.sidebar:
                 st.session_state["results"] = []
             else:
                 bundle = st.session_state.get("bundle")
-    else:
+
+    elif input_mode == "Raw Request JSON":
         raw_json_upload = st.file_uploader("Upload Request JSON (Optional)", type=["json"])
-        default_json = st.session_state.get(
-            "raw_json_input",
-            '{\n  "system": {\n    "retrievalReferenceNumber": "032806025975",\n    "terminalId": "00009441"\n  },\n  "accountNumber": "4568781099002868"\n}',
-        )
+        default_json = st.session_state.get("raw_json_input", DEFAULT_RAW_JSON)
         if raw_json_upload is not None:
             default_json = raw_json_upload.read().decode("utf-8", errors="replace")
         raw_json_text = st.text_area("Paste Request JSON:", value=default_json, height=180, key="raw_json_box")
@@ -200,45 +373,85 @@ with st.sidebar:
                 st.error(f"Invalid JSON: {exc}")
         bundle = st.session_state.get("bundle")
 
+    else:
+        raw_xml_upload = st.file_uploader("Upload Request XML (Optional)", type=["xml"])
+        default_xml = st.session_state.get("raw_xml_input", DEFAULT_RAW_XML)
+        if raw_xml_upload is not None:
+            default_xml = raw_xml_upload.read().decode("utf-8", errors="replace")
+        raw_xml_text = st.text_area("Paste Request XML:", value=default_xml, height=180, key="raw_xml_box")
+        if st.button("🔍 Parse XML into Test Rules", type="primary", use_container_width=True):
+            try:
+                bundle = analyze_raw_xml(raw_xml_text)
+                st.session_state["source_sig"] = f"xml:{hash(raw_xml_text)}"
+                st.session_state["bundle"] = bundle
+                st.session_state["base_headers_text"] = json.dumps(bundle.sample_headers, indent=2)
+                st.session_state["base_body_text"] = bundle.sample_request
+                st.session_state["results"] = []
+                st.success(f"Extracted {len(bundle.input_rules)} fields from XML.")
+            except Exception as exc:
+                st.error(f"Invalid XML: {exc}")
+        bundle = st.session_state.get("bundle")
+
     st.divider()
-    st.header("2. Endpoint & Execution")
+    st.header("2. Endpoint")
     preset_name = st.selectbox("Environment Preset:", list(presets.keys()))
     preset_cfg = presets[preset_name]
     default_base = preset_cfg.get("base_url", "http://localhost:8080").rstrip("/")
     spec_path = (bundle.endpoint if bundle else "") or "/api/service"
-    if spec_path.startswith("http"):
-        suggested_url = spec_path
-    else:
-        suggested_url = f"{default_base}/{spec_path.lstrip('/')}"
+    suggested_url = spec_path if spec_path.startswith("http") else f"{default_base}/{spec_path.lstrip('/')}"
 
     target_url = st.text_input("Target Service URL:", value=suggested_url)
-    col_m, col_c = st.columns(2)
-    with col_m:
-        http_method = st.selectbox("Method:", ["POST", "GET", "PUT"])
-    with col_c:
-        concurrency = st.number_input("Threads:", min_value=1, max_value=20, value=5)
-
-    col_t, col_d = st.columns(2)
-    with col_t:
-        timeout_sec = st.number_input(
-            "Timeout (s):", min_value=1, max_value=120, value=int(preset_cfg.get("timeout_sec", 15))
-        )
-    with col_d:
-        dry_run_mode = st.checkbox("Dry-Run", value=False, help="Simulate responses locally without hitting the URL.")
-
-    disable_ssl = st.checkbox("Disable SSL Verification", value=not bool(preset_cfg.get("verify_ssl", False)))
-    ca_bundle_path = st.text_input("Custom CA Bundle (.pem/.crt):", value="")
+    http_method = st.selectbox("HTTP Method:", ["POST", "GET", "PUT"])
 
     st.divider()
-    st.header("3. Auth & Request Headers")
+    st.header("3. Auth & Request-ID")
     cimb_apikey_val = st.text_input("CIMB-APIKey:", value=st.session_state.get("cimb_apikey", ""), key="cimb_apikey")
-    request_id_val = st.text_input("Request-ID:", value=st.session_state.get("request_id", ""), key="request_id")
-    auto_uuid = st.checkbox("Auto-generate UUID Request-ID per call", value=True)
+
+    rid_mode_label = st.selectbox(
+        "Request-ID Mode:",
+        ["Prefix + Random Digits", "Auto UUID", "Static"],
+        help="Applies to JSON Request-ID header and XML <CIMB_RqUID> tag.",
+    )
+    if rid_mode_label == "Prefix + Random Digits":
+        c_pre, c_dig = st.columns([2, 1])
+        with c_pre:
+            rid_prefix = st.text_input("Prefix:", value=st.session_state.get("rid_prefix", "QA-IDM-"), key="rid_prefix")
+        with c_dig:
+            rid_digits = st.number_input("Digits:", min_value=1, max_value=12, value=3, key="rid_digits")
+        request_id_cfg = RequestIdConfig(mode="prefix_random", prefix=rid_prefix, random_digits=int(rid_digits))
+        st.caption(f"Example: `{rid_prefix}{'0' * (int(rid_digits) - 1)}7` (randomized per call)")
+    elif rid_mode_label == "Auto UUID":
+        request_id_cfg = RequestIdConfig(mode="uuid")
+        st.caption("Generates a fresh UUID v4 per call.")
+    else:
+        rid_static = st.text_input("Request-ID (Static):", value=st.session_state.get("rid_static", ""), key="rid_static")
+        request_id_cfg = RequestIdConfig(mode="static", static_value=rid_static)
+
     st.text_input("CIMB-Timestamp (live per call):", value=get_cimb_timestamp(), disabled=True)
 
+    st.divider()
+    with st.expander("⚙️ Advanced Options", expanded=False):
+        concurrency = st.number_input("Threads (Concurrency):", min_value=1, max_value=20, value=5)
+        timeout_sec = st.number_input(
+            "Timeout (seconds):", min_value=1, max_value=120, value=int(preset_cfg.get("timeout_sec", 15))
+        )
+        disable_ssl = st.checkbox("Disable SSL Verification", value=not bool(preset_cfg.get("verify_ssl", False)))
+        ca_bundle_path = st.text_input("Custom CA Bundle (.pem/.crt):", value="")
+        dry_run_mode = st.checkbox(
+            "Dry-Run (Simulate Locally)", value=False, help="Simulate responses locally without hitting the URL."
+        )
+
 if bundle is None:
-    st.info("Upload an **IDM Excel (.xlsx)** or paste a **Raw Request JSON** in the sidebar to begin.")
+    st.info("Upload an **IDM Excel (.xlsx)** or paste a **Raw Request JSON / XML** in the sidebar to begin.")
     st.stop()
+
+# Show live execution monitor (with Force Cancel) whenever a job is active
+render_live_execution_monitor()
+
+# Show last completion/cancellation banner once
+if st.session_state.get("last_run_banner"):
+    level, msg = st.session_state.pop("last_run_banner")
+    getattr(st, level, st.info)(msg)
 
 # Summary Banner
 st.info(
@@ -279,13 +492,11 @@ with tab_rules:
                 st.session_state["base_body_text"] = synth
                 st.rerun()
         with btn_row2:
-            if bundle.format_mode == "JSON" and st.button("🧹 Format JSON"):
-                try:
-                    formatted = json.dumps(json.loads(st.session_state.get("base_body_text", "{}")), indent=2)
-                    st.session_state["base_body_text"] = formatted
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Invalid JSON: {exc}")
+            if st.button(f"🧹 Format {bundle.format_mode}"):
+                raw_cur = st.session_state.get("base_body_text", "")
+                formatted, _ = pretty_body(raw_cur)
+                st.session_state["base_body_text"] = formatted
+                st.rerun()
 
         base_body_text = st.text_area(
             f"Base Request Payload ({bundle.format_mode}):",
@@ -296,18 +507,41 @@ with tab_rules:
         st.session_state["base_body_text"] = base_body_text
 
     st.subheader(f"Input Field Rules ({len(bundle.input_rules)} fields) — Editable")
+    dtype_choices = list(DATA_TYPE_OPTIONS)
+    for r in bundle.input_rules:
+        if r.data_type and r.data_type not in dtype_choices:
+            dtype_choices.append(r.data_type)
+
     edited_rules_df = st.data_editor(
         rules_to_df(bundle.input_rules),
         use_container_width=True,
         hide_index=True,
         num_rows="fixed",
+        column_config={
+            "Include": st.column_config.CheckboxColumn("Include"),
+            "Location": st.column_config.SelectboxColumn("Location", options=LOCATION_OPTIONS, required=True),
+            "Data Type": st.column_config.SelectboxColumn("Data Type", options=dtype_choices, required=True),
+            "M/O": st.column_config.SelectboxColumn("M/O", options=MANDATORY_OPTIONS, required=True),
+            "Min Len": st.column_config.NumberColumn("Min Len", min_value=0, step=1),
+            "Max Len": st.column_config.NumberColumn("Max Len", min_value=0, step=1),
+            "Regex Preset": st.column_config.SelectboxColumn(
+                "Regex Preset",
+                options=list(REGEX_PRESETS.keys()),
+                help="Select a preset to auto-fill Pattern, or choose Custom to type your own regex.",
+            ),
+            "Pattern": st.column_config.TextColumn("Pattern (Regex)"),
+        },
         key="input_rules_editor",
     )
     bundle.input_rules = apply_df_edits_to_rules(bundle.input_rules, edited_rules_df)
 
     if bundle.output_rules:
         with st.expander(f"📤 Output Response Rules ({len(bundle.output_rules)} fields — used for Positive Schema Audit)"):
-            st.dataframe(rules_to_df(bundle.output_rules).drop(columns=["Include"]), use_container_width=True, hide_index=True)
+            st.dataframe(
+                rules_to_df(bundle.output_rules).drop(columns=["Include", "Regex Preset"]),
+                use_container_width=True,
+                hide_index=True,
+            )
 
 # Resolve effective base headers
 try:
@@ -320,12 +554,13 @@ if bundle.format_mode == "JSON":
     effective_headers["Content-Type"] = effective_headers.get("Content-Type", "application/json")
     if cimb_apikey_val:
         effective_headers["CIMB-APIKey"] = cimb_apikey_val
-    if request_id_val:
-        effective_headers["Request-ID"] = request_id_val
     effective_headers["CIMB-Timestamp"] = get_cimb_timestamp()
+else:
+    effective_headers["Content-Type"] = effective_headers.get("Content-Type", "application/xml")
 
 effective_body = st.session_state.get("base_body_text", bundle.sample_request)
 ssl_verify: bool | str = ca_bundle_path.strip() if ca_bundle_path.strip() else (not disable_ssl)
+job_running = st.session_state.get("active_job") is not None
 
 # --------------------------------------------------------------------------- #
 # TAB 2: Generated Test Cases & Pre-Run Preview
@@ -342,7 +577,9 @@ with tab_preview:
         selected_categories=selected_cats,
     )
 
-    st.caption(f"Generated **{len(generated_cases)}** test cases. You can uncheck `Include` or edit expected values below before running.")
+    st.caption(
+        f"Generated **{len(generated_cases)}** test cases. Uncheck `Include` or edit expected values below before running."
+    )
     edited_cases_df = st.data_editor(
         cases_to_df(generated_cases),
         use_container_width=True,
@@ -369,10 +606,10 @@ with tab_preview:
                 rules_by_path=rules_map,
                 all_rules=bundle.input_rules,
                 format_mode=bundle.format_mode,
-                auto_uuid_request_id=auto_uuid,
+                request_id_cfg=request_id_cfg,
             )
             if p_orig or p_mut:
-                st.caption(f"Mutation: `{prev_tc.target_path}` | `{p_orig}` → `{p_mut}`")
+                st.caption(f"Changes: `{prev_tc.target_path}` | `{p_orig}` → `{p_mut}`")
             pc1, pc2 = st.columns(2)
             with pc1:
                 st.markdown("**Headers**")
@@ -385,31 +622,25 @@ with tab_preview:
                 st.code(fmt_b, language=lang_b)
 
     active_count = sum(1 for c in generated_cases if c.include)
-    if st.button(f"🚀 Run {active_count} Selected Test Cases", type="primary", use_container_width=True):
-        prog_bar = st.progress(0, text="Executing test cases...")
-
-        def on_prog(done: int, total: int) -> None:
-            prog_bar.progress(done / max(total, 1), text=f"Executed {done}/{total} cases...")
-
-        results = execute_batch(
-            generated_cases,
+    if st.button(
+        f"🚀 Run {active_count} Selected Test Cases",
+        type="primary",
+        use_container_width=True,
+        disabled=job_running or active_count == 0,
+    ):
+        confirm_run_dialog(
+            cases_to_run=generated_cases,
             target_url=target_url,
             http_method=http_method,
             base_headers=effective_headers,
             base_body=effective_body,
-            input_rules=bundle.input_rules,
-            output_rules=bundle.output_rules,
-            format_mode=bundle.format_mode,
+            bundle=bundle,
             timeout_sec=int(timeout_sec),
             ssl_verify=ssl_verify,
             dry_run=dry_run_mode,
-            auto_uuid_request_id=auto_uuid,
+            request_id_cfg=request_id_cfg,
             concurrency=int(concurrency),
-            progress_cb=on_prog,
         )
-        prog_bar.empty()
-        st.session_state["results"] = results
-        st.success(f"Completed {len(results)} test cases! Open Tab **3️⃣ Execution Results & Inspector** to inspect.")
 
 # --------------------------------------------------------------------------- #
 # TAB 3: Execution Results & Interactive Inspector
@@ -432,37 +663,42 @@ with tab_results:
         k4.metric("Pass Rate", f"{pass_rate:.1f}%")
         k5.metric("Avg Latency", f"{avg_lat} ms")
 
-        act1, act2, _ = st.columns([1.2, 1.4, 2])
+        act1, act2, _ = st.columns([1.2, 1.8, 1.6])
         with act1:
-            if fail_cnt > 0 and st.button(f"🔄 Re-run {fail_cnt} Failed Only"):
+            if fail_cnt > 0 and st.button(f"🔄 Re-run {fail_cnt} Failed Only", disabled=job_running):
                 failed_ids = {r.case_id for r in results if r.result == "FAIL"}
                 cases_map = {c.case_id: c for c in st.session_state.get("generated_cases", [])}
                 to_rerun = [cases_map[cid] for cid in failed_ids if cid in cases_map]
                 if to_rerun:
-                    rerun_res = execute_batch(
-                        to_rerun,
+                    confirm_run_dialog(
+                        cases_to_run=to_rerun,
                         target_url=target_url,
                         http_method=http_method,
                         base_headers=effective_headers,
                         base_body=effective_body,
-                        input_rules=bundle.input_rules,
-                        output_rules=bundle.output_rules,
-                        format_mode=bundle.format_mode,
+                        bundle=bundle,
                         timeout_sec=int(timeout_sec),
                         ssl_verify=ssl_verify,
                         dry_run=dry_run_mode,
-                        auto_uuid_request_id=auto_uuid,
+                        request_id_cfg=request_id_cfg,
                         concurrency=int(concurrency),
+                        merge_base=results,
                     )
-                    by_id = {r.case_id: r for r in rerun_res}
-                    st.session_state["results"] = [by_id.get(r.case_id, r) for r in results]
-                    st.rerun()
         with act2:
-            excel_bytes = build_excel_report(results)
+            excel_bytes = build_excel_report(
+                results,
+                service_name=bundle.service_name or "IDMService",
+                format_mode=bundle.format_mode,
+                target_url=target_url,
+            )
+            report_fname = build_report_filename(
+                service_name=bundle.service_name or "IDMService",
+                format_mode=bundle.format_mode,
+            )
             st.download_button(
-                label="📥 Download Styled Excel (.xlsx)",
+                label=f"📥 Download Excel ({report_fname})",
                 data=excel_bytes,
-                file_name=f"IDM_Verification_Report_{bundle.format_mode}.xlsx",
+                file_name=report_fname,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
@@ -496,15 +732,16 @@ with tab_results:
             [
                 {
                     "Case #": r.case_id,
-                    "Result": "✅ SUCCESS" if r.result == "SUCCESS" else "❌ FAIL",
                     "Location": r.location,
                     "Field Name": r.field_name,
                     "Test Case": r.test_case,
+                    "Changes": r.mutation_diff,
                     "Exp HTTP": r.expected_http_status,
-                    "Act HTTP": r.actual_http_status,
                     "Exp Code": r.expected_status_code,
+                    "Act HTTP": r.actual_http_status,
                     "Act Code": r.actual_status_code or "-",
                     "Latency (ms)": r.latency_ms,
+                    "Result": "✅ SUCCESS" if r.result == "SUCCESS" else "❌ FAIL",
                     "Notes": r.notes,
                 }
                 for r in filtered
@@ -540,9 +777,9 @@ with tab_results:
                 badge = "✅ SUCCESS" if selected_result.result == "SUCCESS" else "❌ FAIL"
                 st.subheader(f"{badge} — #{selected_result.case_id}: {selected_result.test_case}")
                 if selected_result.mutation_diff:
-                    st.code(f"Mutation Diff: {selected_result.mutation_diff}", language="text")
+                    st.code(f"Changes: {selected_result.mutation_diff}", language="text")
             with hdr_right:
-                if st.button("🔄 Re-run This Case", use_container_width=True):
+                if st.button("🔄 Re-run This Case", use_container_width=True, disabled=job_running):
                     cases_map = {c.case_id: c for c in st.session_state.get("generated_cases", [])}
                     tc_obj = cases_map.get(selected_result.case_id)
                     if tc_obj:
@@ -559,20 +796,18 @@ with tab_results:
                             timeout_sec=int(timeout_sec),
                             ssl_verify=ssl_verify,
                             dry_run=dry_run_mode,
-                            auto_uuid_request_id=auto_uuid,
+                            request_id_cfg=request_id_cfg,
                         )
                         st.session_state["results"] = [
                             single_res if r.case_id == single_res.case_id else r for r in results
                         ]
                         st.rerun()
 
-            # Assertion breakdown
             a1, a2, a3 = st.columns(3)
             a1.metric("HTTP Status", f"Actual: {selected_result.actual_http_status}", f"Expected: {selected_result.expected_http_status}", delta_color="off")
             a2.metric("Status Code", f"Actual: {selected_result.actual_status_code or '-'}", f"Expected: {selected_result.expected_status_code}", delta_color="off")
             a3.metric("Latency", f"{selected_result.latency_ms} ms", selected_result.notes, delta_color="off")
 
-            # Side-by-side Request vs Response
             req_col, resp_col = st.columns(2)
             with req_col:
                 st.markdown("#### 📤 Sent Request")

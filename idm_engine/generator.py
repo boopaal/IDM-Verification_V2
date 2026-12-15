@@ -6,19 +6,35 @@ import copy
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import random
 import re
 import shlex
 import uuid
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from .models import FieldRule, TestCaseSpec
+from .models import FieldRule, RequestIdConfig, TestCaseSpec
 
 WIB_TZ = timezone(timedelta(hours=7))
 
 
 def get_cimb_timestamp() -> str:
     return datetime.now(WIB_TZ).strftime("%Y-%m-%dT%H:%M:%S+07:00")
+
+
+def generate_request_id(cfg: RequestIdConfig | None) -> str:
+    """Generate a Request-ID / CIMB_RqUID according to RequestIdConfig."""
+    if cfg is None:
+        return ""
+    mode = (cfg.mode or "static").strip().lower()
+    if mode == "uuid":
+        return str(uuid.uuid4())
+    if mode == "prefix_random":
+        digits = max(1, min(int(cfg.random_digits or 3), 12))
+        upper = (10 ** digits) - 1
+        suffix = f"{random.randint(0, upper):0{digits}d}"
+        return f"{cfg.prefix}{suffix}"
+    return cfg.static_value
 
 
 HEADER_PROTOCOL_TEMPLATES = [
@@ -381,11 +397,25 @@ def _compute_mutated_value(orig_val: Any, mut_type: str, rule: FieldRule | None)
         ch = "9" if is_numeric_str else "X"
         return ch * target_len
     if mut_type == "regex":
-        if "numeric" in dtype or "int" in dtype or "number" in dtype:
-            return "ABC_INVALID"
-        if "date" in dtype or "time" in dtype:
-            return "9999-99-99"
-        return "@@@INVALID_REGEX!!!"
+        candidates: list[str] = []
+        if "numeric" in dtype or "int" in dtype or "number" in dtype or "long" in dtype:
+            candidates.extend(["ABC_INVALID", "@@@INVALID!!!"])
+        elif "date" in dtype or "time" in dtype:
+            candidates.extend(["9999-99-99", "NOT-A-DATE"])
+        elif "bool" in dtype:
+            candidates.extend(["NOT_A_BOOL", "999"])
+        candidates.extend(["@@@INVALID_REGEX!!!", "ABC_INVALID", "123456", "invalid-format"])
+
+        pattern = (rule.pattern if rule else "").strip()
+        if pattern:
+            try:
+                rx = re.compile(pattern)
+                for cand in candidates:
+                    if not rx.fullmatch(cand):
+                        return cand
+            except re.error:
+                pass
+        return candidates[0]
     if mut_type == "lov":
         return "INVALID_LOV_999"
     return orig_val
@@ -455,23 +485,45 @@ def strip_optional_fields_json(obj: Any, input_rules: list[FieldRule]) -> Any:
     return cloned
 
 
-def mutate_xml_element(xml_str: str, tag_name: str, mode: str = "missing", new_text: str | None = None, rule: FieldRule | None = None) -> tuple[str, str, str]:
+def _xml_local_tag(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def mutate_xml_element(
+    xml_str: str,
+    target_path_or_tag: str,
+    mode: str = "missing",
+    new_text: str | None = None,
+    rule: FieldRule | None = None,
+) -> tuple[str, str, str]:
+    """Mutate an XML element by exact XPath (/Root/Parent/Tag) or local tag name."""
     try:
-        namespaces = dict([node for _, node in ET.iterparse(io.StringIO(xml_str), events=["start-ns"])])
+        namespaces = dict(
+            node for _, node in ET.iterparse(io.StringIO(xml_str), events=["start-ns"])
+        )
         for prefix, uri in namespaces.items():
             ET.register_namespace(prefix, uri)
         root = ET.fromstring(xml_str)
+        use_xpath = target_path_or_tag.startswith("/")
+        target_norm = target_path_or_tag.strip()
         orig_preview = ""
         mut_preview = ""
-        for elem in root.iter():
-            local_name = elem.tag.split("}")[-1]
-            if local_name == tag_name:
+        found = False
+
+        def walk(elem: ET.Element, parent: ET.Element | None, cur_path: str) -> None:
+            nonlocal orig_preview, mut_preview, found
+            if found:
+                return
+            local_name = _xml_local_tag(elem.tag)
+            this_path = f"{cur_path}/{local_name}"
+            matched = (this_path == target_norm) if use_xpath else (local_name == target_norm)
+            if matched:
+                found = True
                 orig_preview = repr(elem.text or "")
                 if new_text is not None:
                     elem.text = new_text
                     mut_preview = repr(new_text)
                 elif mode == "missing":
-                    parent = next((p for p in root.iter() if elem in list(p)), None)
                     if parent is not None:
                         parent.remove(elem)
                     mut_preview = "<DELETED>"
@@ -479,10 +531,23 @@ def mutate_xml_element(xml_str: str, tag_name: str, mode: str = "missing", new_t
                     val = str(_compute_mutated_value(elem.text or "", mode, rule))
                     elem.text = val
                     mut_preview = repr(val)
-                break
+                return
+            for child in list(elem):
+                walk(child, elem, this_path)
+
+        walk(root, None, "")
         return ET.tostring(root, encoding="unicode"), orig_preview, mut_preview
     except Exception:
         return xml_str, "", ""
+
+
+def strip_optional_fields_xml(xml_str: str, input_rules: list[FieldRule]) -> str:
+    out = xml_str
+    for rule in input_rules:
+        if not rule.is_header and not rule.is_mandatory:
+            target = rule.path if rule.path.startswith("/") else rule.field_name
+            out, _, _ = mutate_xml_element(out, target, mode="missing", rule=rule)
+    return out
 
 
 def build_mutated_request(
@@ -493,14 +558,20 @@ def build_mutated_request(
     all_rules: list[FieldRule] | None = None,
     format_mode: str = "JSON",
     auto_uuid_request_id: bool = False,
+    request_id_cfg: RequestIdConfig | None = None,
 ) -> tuple[dict[str, str], str, str, str]:
     """Build (headers, body_str, orig_preview, mut_preview) for a TestCaseSpec."""
     headers = dict(base_headers)
+    effective_rid_cfg = request_id_cfg
+    if effective_rid_cfg is None and auto_uuid_request_id:
+        effective_rid_cfg = RequestIdConfig(mode="uuid")
+    generated_rid = generate_request_id(effective_rid_cfg) if effective_rid_cfg else ""
+
     if format_mode.upper() == "JSON":
         if "CIMB-Timestamp" in headers:
             headers["CIMB-Timestamp"] = get_cimb_timestamp()
-        if auto_uuid_request_id:
-            headers["Request-ID"] = str(uuid.uuid4())
+        if generated_rid:
+            headers["Request-ID"] = generated_rid
 
     rule = (rules_by_path or {}).get(tc.target_path)
     tc_lower = tc.test_case.lower()
@@ -550,25 +621,34 @@ def build_mutated_request(
         return headers, json.dumps(mutated_obj, indent=2), orig_p, mut_p
 
     # XML Mode
+    xml_body = base_body
+    if generated_rid and "rquid" not in tc_lower:
+        xml_body, _, _ = mutate_xml_element(xml_body, "CIMB_RqUID", new_text=generated_rid)
+
     if tc.mutation_type == "positive":
-        return headers, base_body, "-", "Valid Base Payload"
+        return headers, xml_body, "-", "Valid Base Payload"
+
+    if tc.mutation_type == "positive_mandatory_only":
+        stripped_xml = strip_optional_fields_xml(xml_body, all_rules or [])
+        return headers, stripped_xml, "All Fields", "Optional Fields Stripped"
 
     if tc.mutation_type == "header_protocol":
         if "invalid content-type" in tc_lower:
             orig = repr(headers.get("Content-Type", ""))
             headers["Content-Type"] = "application/json"
-            return headers, base_body, orig, "'application/json'"
+            return headers, xml_body, orig, "'application/json'"
         if "consumer id" in tc_lower:
-            b, o, m = mutate_xml_element(base_body, "CIMB_ConsumerId", new_text="INVALID_CONSUMER_999")
+            b, o, m = mutate_xml_element(xml_body, "CIMB_ConsumerId", new_text="INVALID_CONSUMER_999")
             return headers, b, o, m
         if "service id" in tc_lower:
-            b, o, m = mutate_xml_element(base_body, "CIMB_ServiceName", new_text="INVALID_SERVICE_NAME")
+            b, o, m = mutate_xml_element(xml_body, "CIMB_ServiceName", new_text="INVALID_SERVICE_NAME")
             return headers, b, o, m
         if "authentication" in tc_lower:
-            b, o, m = mutate_xml_element(base_body, "CIMB_ConsumerPasswd", new_text="WRONG_PASSWORD_123")
+            b, o, m = mutate_xml_element(xml_body, "CIMB_ConsumerPasswd", new_text="WRONG_PASSWORD_123")
             return headers, b, o, m
 
-    b, o, m = mutate_xml_element(base_body, tc.field_name, mode=tc.mutation_type, rule=rule)
+    xml_target = tc.target_path if tc.target_path.startswith("/") else tc.field_name
+    b, o, m = mutate_xml_element(xml_body, xml_target, mode=tc.mutation_type, rule=rule)
     return headers, b, o, m
 
 

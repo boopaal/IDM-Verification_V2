@@ -5,6 +5,61 @@ from __future__ import annotations
 from dataclasses import dataclass, field as dc_field
 from typing import Any
 
+DATA_TYPE_OPTIONS: list[str] = [
+    "String",
+    "String (Numeric Only)",
+    "AlphaNumeric",
+    "Integer",
+    "Long",
+    "Number",
+    "Decimal",
+    "Boolean",
+    "Date",
+    "Datetime",
+    "OpenEnum",
+    "ClosedEnum",
+    "NC",
+    "Array",
+]
+
+MANDATORY_OPTIONS: list[str] = ["M", "O", "C", "N"]
+LOCATION_OPTIONS: list[str] = ["Body", "Header"]
+
+REGEX_PRESETS: dict[str, str] = {
+    "None": "",
+    "Numeric Only": r"^\d+$",
+    "AlphaNumeric": r"^[A-Za-z0-9]+$",
+    "Alpha Only": r"^[A-Za-z]+$",
+    "ISO Date (YYYY-MM-DD)": r"^\d{4}-\d{2}-\d{2}$",
+    "ISO Datetime": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}.*$",
+    "Email": r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    "UUID": r"^[0-9a-fA-F-]{36}$",
+    "Y/N Flag": r"^[YN]$",
+    "Custom": "",
+}
+
+
+def preset_name_for_pattern(pattern: str) -> str:
+    """Return matching REGEX_PRESETS key for a given pattern string."""
+    p = (pattern or "").strip()
+    if not p:
+        return "None"
+    for name, regex in REGEX_PRESETS.items():
+        if name not in ("None", "Custom") and regex == p:
+            return name
+    return "Custom"
+
+
+@dataclass
+class RequestIdConfig:
+    """Configuration for Request-ID / CIMB_RqUID generation per test call."""
+
+    mode: str = "prefix_random"  # "prefix_random" | "uuid" | "static"
+    prefix: str = "QA-IDM-"
+    random_digits: int = 3
+    static_value: str = ""
+
+
 
 @dataclass
 class FieldRule:

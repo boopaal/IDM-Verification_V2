@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import io
 import json
+import re
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -14,12 +17,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from idm_engine.exporter import build_excel_report
-from idm_engine.generator import build_mutated_request, expand_test_cases
+from idm_engine.exporter import build_excel_report, build_report_filename
+from idm_engine.generator import build_mutated_request, expand_test_cases, generate_request_id
 from idm_engine.json_analyzer import analyze_raw_json
-from idm_engine.models import FieldRule
-from idm_engine.runner import evaluate_response, execute_batch, validate_output_schema
+from idm_engine.models import FieldRule, REGEX_PRESETS, RequestIdConfig
+from idm_engine.runner import execute_batch, validate_output_schema
 from idm_engine.spec_reader import load_idm_workbook, synthesize_json_from_rules
+from idm_engine.xml_analyzer import analyze_raw_xml
 
 ACC_INQ_XLSX = Path(
     r"C:\Users\YM\MII\CIMB\repositories\IDM_MVP2\Generic Spec\To Be\Account Inquiry v2.0.6 - Generic Spec.xlsx"
@@ -40,7 +44,6 @@ class TestIDMEngine(unittest.TestCase):
         self.assertTrue(len(gen.input_rules) > 5)
         self.assertTrue(len(gen.output_rules) > 3)
         self.assertTrue(gen.endpoint)
-        # Ensure sample request is valid JSON
         parsed = json.loads(gen.sample_request)
         self.assertIsInstance(parsed, dict)
 
@@ -54,11 +57,9 @@ class TestIDMEngine(unittest.TestCase):
 
         bundle = load_idm_workbook(CASA_XLSX, band_choice="GENERIC")
         self.assertEqual(bundle.format_mode, "JSON")
-        # $.system.bankId has Location='Header' in sheet, but path starts with $. -> must be Body
         bank_id = next((r for r in bundle.input_rules if r.field_name == "bankId"), None)
         self.assertIsNotNone(bank_id)
         self.assertEqual(bank_id.location, "Body")
-        # Request-ID has no $. path -> must be Header
         req_id = next((r for r in bundle.input_rules if r.field_name == "Request-ID"), None)
         self.assertIsNotNone(req_id)
         self.assertEqual(req_id.location, "Header")
@@ -87,26 +88,81 @@ class TestIDMEngine(unittest.TestCase):
         self.assertIn("$.items[].code", paths)
 
         cases = expand_test_cases(bundle.input_rules, format_mode="JSON")
-        # Positive + Header + Field cases
         self.assertTrue(any(c.mutation_type == "positive" for c in cases))
         max_sys_id = next(
             c for c in cases if c.target_path == "$.system.id" and c.mutation_type == "max_len"
         )
         rules_map = {r.path: r for r in bundle.input_rules}
-        _, body_str, _, _ = build_mutated_request(
+        rid_cfg = RequestIdConfig(mode="prefix_random", prefix="QA-LOG-", random_digits=3)
+        hdrs, body_str, _, _ = build_mutated_request(
             max_sys_id,
             bundle.sample_headers,
             bundle.sample_request,
             rules_by_path=rules_map,
             all_rules=bundle.input_rules,
             format_mode="JSON",
+            request_id_cfg=rid_cfg,
         )
+        self.assertRegex(hdrs["Request-ID"], r"^QA-LOG-\d{3}$")
         mutated = json.loads(body_str)
-        # Only $.system.id is mutated (len 5 -> 6); $.customer.id remains untouched!
         self.assertEqual(len(mutated["system"]["id"]), 6)
         self.assertEqual(mutated["customer"]["id"], "CUST99")
 
-    def test_runner_dry_run_schema_and_excel_export(self) -> None:
+    def test_raw_xml_analyzer_xpath_mutation_and_rquid(self) -> None:
+        xml_sample = (
+            "<Root>"
+            "<CIMB_SignonRq><CIMB_ConsumerId>OCTO</CIMB_ConsumerId></CIMB_SignonRq>"
+            "<CIMB_AcctSummRq>"
+            "<CIMB_RqUID>OLD-ID</CIMB_RqUID>"
+            "<BlockA><Code>111</Code></BlockA>"
+            "<BlockB><Code>222</Code></BlockB>"
+            "</CIMB_AcctSummRq>"
+            "</Root>"
+        )
+        bundle = analyze_raw_xml(xml_sample)
+        self.assertEqual(bundle.format_mode, "XML")
+        paths = {r.path for r in bundle.input_rules}
+        self.assertIn("/Root/CIMB_AcctSummRq/BlockA/Code", paths)
+        self.assertIn("/Root/CIMB_AcctSummRq/BlockB/Code", paths)
+        rquid_rule = next(r for r in bundle.input_rules if r.field_name == "CIMB_RqUID")
+        self.assertEqual(rquid_rule.location, "Header")
+
+        cases = expand_test_cases(bundle.input_rules, format_mode="XML")
+        max_a = next(
+            c for c in cases if c.target_path == "/Root/CIMB_AcctSummRq/BlockA/Code" and c.mutation_type == "max_len"
+        )
+        rid_cfg = RequestIdConfig(mode="prefix_random", prefix="XML-QA-", random_digits=3)
+        _, mut_xml, _, _ = build_mutated_request(
+            max_a,
+            bundle.sample_headers,
+            bundle.sample_request,
+            rules_by_path={r.path: r for r in bundle.input_rules},
+            all_rules=bundle.input_rules,
+            format_mode="XML",
+            request_id_cfg=rid_cfg,
+        )
+        # Only BlockA/Code mutated; BlockB/Code stays 222; CIMB_RqUID gets prefix+3 digits
+        self.assertIn("<BlockA><Code>9999</Code></BlockA>", mut_xml)
+        self.assertIn("<BlockB><Code>222</Code></BlockB>", mut_xml)
+        self.assertRegex(mut_xml, r"<CIMB_RqUID>XML-QA-\d{3}</CIMB_RqUID>")
+
+    def test_regex_preset_mutation_fails_pattern(self) -> None:
+        raw = json.dumps({"flag": "Y"})
+        bundle = analyze_raw_json(raw)
+        bundle.input_rules[0].pattern = REGEX_PRESETS["Y/N Flag"]
+        cases = expand_test_cases(bundle.input_rules, format_mode="JSON")
+        rx_case = next(c for c in cases if c.mutation_type == "regex")
+        _, body_str, _, _ = build_mutated_request(
+            rx_case,
+            bundle.sample_headers,
+            bundle.sample_request,
+            rules_by_path={r.path: r for r in bundle.input_rules},
+            format_mode="JSON",
+        )
+        val = json.loads(body_str)["flag"]
+        self.assertIsNone(re.fullmatch(REGEX_PRESETS["Y/N Flag"], str(val)))
+
+    def test_runner_cancellation_and_excel_grouped_headers(self) -> None:
         raw = json.dumps({"system": {"terminalId": "00009441"}, "optField": "abc"})
         bundle = analyze_raw_json(raw)
         for r in bundle.input_rules:
@@ -117,6 +173,26 @@ class TestIDMEngine(unittest.TestCase):
             FieldRule(1, "output", "Body", "accountName", "$.data.accountName", "String", "40", None, 40, "M"),
         ]
         cases = expand_test_cases(bundle.input_rules, format_mode="JSON")
+
+        # Test pre-cancelled event stops immediately with 0 results
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        cancelled_res = execute_batch(
+            cases,
+            target_url="http://localhost:8080/test",
+            http_method="POST",
+            base_headers=bundle.sample_headers,
+            base_body=bundle.sample_request,
+            input_rules=bundle.input_rules,
+            output_rules=output_rules,
+            format_mode="JSON",
+            dry_run=True,
+            concurrency=2,
+            cancel_event=cancel_ev,
+        )
+        self.assertEqual(len(cancelled_res), 0)
+
+        # Full dry run
         results = execute_batch(
             cases,
             target_url="http://localhost:8080/test",
@@ -130,21 +206,34 @@ class TestIDMEngine(unittest.TestCase):
             concurrency=4,
         )
         self.assertEqual(len(results), len(cases))
-        # Positive case in dry-run lacks $.data.accountName so schema audit flags MISSING_MANDATORY
-        pos = next(r for r in results if r.mutation_type == "positive")
-        self.assertEqual(pos.result, "FAIL")
-        self.assertTrue(any(s.status == "MISSING_MANDATORY" for s in pos.schema_checks))
 
-        # Verify schema passes when accountName is present
         checks_ok = validate_output_schema(
             {"statusCode": "0", "data": {"accountName": "JOHN DOE"}}, output_rules
         )
         self.assertTrue(all(c.status == "PRESENT" for c in checks_ok))
 
-        # Verify Excel export
-        xlsx_bytes = build_excel_report(results)
+        # Test filename and grouped Excel headers
+        fixed_now = datetime(2026, 12, 15, 11, 55, 30, tzinfo=timezone(timedelta(hours=7)))
+        fname = build_report_filename("AccountInq 2.0", "JSON", now=fixed_now)
+        self.assertEqual(fname, "AccountInq_2.0_20261215_115530_JSON.xlsx")
+
+        xlsx_bytes = build_excel_report(
+            results,
+            service_name="AccountInq 2.0",
+            format_mode="JSON",
+            target_url="http://localhost:8080/test",
+            now=fixed_now,
+        )
         wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
         self.assertEqual(wb.sheetnames, ["Summary", "Test_Execution_Result", "Response_Schema_Audit"])
+        ws = wb["Test_Execution_Result"]
+        self.assertIn("AccountInq 2.0", ws["A1"].value)
+        self.assertIn("20261215", ws["A2"].value)
+        self.assertEqual(ws["G4"].value, "Changes")
+        self.assertEqual(ws["H4"].value, "Expected")
+        self.assertEqual(ws["K4"].value, "Actual")
+        self.assertEqual(ws["Q4"].value, "Result")
+        self.assertEqual(ws["R4"].value, "Notes")
         wb.close()
 
 

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -21,7 +22,7 @@ except ImportError:
     HAS_REQUESTS = False
 
 from .generator import build_curl_command, build_mutated_request
-from .models import ExecutionResult, FieldRule, SchemaCheckItem, TestCaseSpec
+from .models import ExecutionResult, FieldRule, RequestIdConfig, SchemaCheckItem, TestCaseSpec
 
 
 def _http_call(
@@ -279,6 +280,7 @@ def execute_single_test(
     ssl_verify: bool | str = False,
     dry_run: bool = False,
     auto_uuid_request_id: bool = False,
+    request_id_cfg: RequestIdConfig | None = None,
 ) -> ExecutionResult:
     mut_hdrs, mut_body, orig_p, mut_p = build_mutated_request(
         tc,
@@ -288,6 +290,7 @@ def execute_single_test(
         all_rules=all_input_rules,
         format_mode=format_mode,
         auto_uuid_request_id=auto_uuid_request_id,
+        request_id_cfg=request_id_cfg,
     )
     curl_cmd = build_curl_command(http_method, target_url, mut_hdrs, mut_body)
     diff_str = f"{tc.target_path}: {orig_p} -> {mut_p}" if orig_p or mut_p else ""
@@ -368,10 +371,13 @@ def execute_batch(
     ssl_verify: bool | str = False,
     dry_run: bool = False,
     auto_uuid_request_id: bool = False,
+    request_id_cfg: RequestIdConfig | None = None,
     concurrency: int = 5,
     progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    result_cb: Callable[[ExecutionResult], None] | None = None,
 ) -> list[ExecutionResult]:
-    """Execute a list of TestCaseSpec concurrently while preserving order."""
+    """Execute a list of TestCaseSpec concurrently while supporting cooperative cancellation."""
     active_cases = [tc for tc in test_cases if tc.include]
     if not active_cases:
         return []
@@ -381,32 +387,119 @@ def execute_batch(
     results_map: dict[int, ExecutionResult] = {}
     workers = max(1, min(concurrency, 20))
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    def _run_one(tc: TestCaseSpec) -> ExecutionResult | None:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        return execute_single_test(
+            tc,
+            target_url,
+            http_method,
+            base_headers,
+            base_body,
+            rules_by_path,
+            input_rules,
+            output_rules,
+            format_mode,
+            timeout_sec,
+            ssl_verify,
+            dry_run,
+            auto_uuid_request_id,
+            request_id_cfg,
+        )
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         future_to_idx = {
-            pool.submit(
-                execute_single_test,
-                tc,
-                target_url,
-                http_method,
-                base_headers,
-                base_body,
-                rules_by_path,
-                input_rules,
-                output_rules,
-                format_mode,
-                timeout_sec,
-                ssl_verify,
-                dry_run,
-                auto_uuid_request_id,
-            ): idx
+            pool.submit(_run_one, tc): idx
             for idx, tc in enumerate(active_cases)
         }
         completed = 0
         for fut in as_completed(future_to_idx):
+            if cancel_event is not None and cancel_event.is_set():
+                for pending in future_to_idx:
+                    pending.cancel()
             idx = future_to_idx[fut]
-            results_map[idx] = fut.result()
-            completed += 1
-            if progress_cb:
-                progress_cb(completed, total)
+            if fut.cancelled():
+                continue
+            res = fut.result()
+            if res is not None:
+                results_map[idx] = res
+                completed += 1
+                if result_cb:
+                    result_cb(res)
+                if progress_cb:
+                    progress_cb(completed, total)
+            if cancel_event is not None and cancel_event.is_set():
+                break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
-    return [results_map[i] for i in range(total)]
+    return [results_map[i] for i in sorted(results_map.keys())]
+
+
+class RunJob:
+    """Background batch execution controller with live progress and Force Cancel."""
+
+    def __init__(self, total: int, merge_base: list[ExecutionResult] | None = None) -> None:
+        self.total = total
+        self.completed = 0
+        self.passed = 0
+        self.failed = 0
+        self.done = False
+        self.cancelled = False
+        self.error: str = ""
+        self.results: list[ExecutionResult] = []
+        self.merge_base = merge_base
+        self.cancel_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def start(self, **batch_kwargs: Any) -> None:
+        def _worker() -> None:
+            try:
+                def _on_result(res: ExecutionResult) -> None:
+                    with self._lock:
+                        self.completed += 1
+                        if res.result == "SUCCESS":
+                            self.passed += 1
+                        else:
+                            self.failed += 1
+
+                res_list = execute_batch(
+                    cancel_event=self.cancel_event,
+                    result_cb=_on_result,
+                    **batch_kwargs,
+                )
+                with self._lock:
+                    if self.merge_base is not None:
+                        by_id = {r.case_id: r for r in res_list}
+                        self.results = [by_id.get(r.case_id, r) for r in self.merge_base]
+                    else:
+                        self.results = res_list
+                    self.cancelled = self.cancel_event.is_set()
+                    self.done = True
+            except Exception as exc:
+                with self._lock:
+                    self.error = str(exc)
+                    self.done = True
+
+        self._thread = threading.Thread(target=_worker, daemon=True)
+        self._thread.start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        with self._lock:
+            self.cancelled = True
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "total": self.total,
+                "completed": self.completed,
+                "passed": self.passed,
+                "failed": self.failed,
+                "done": self.done,
+                "cancelled": self.cancelled,
+                "error": self.error,
+                "results": list(self.results),
+            }
