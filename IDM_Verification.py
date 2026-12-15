@@ -458,8 +458,9 @@ if bundle is None:
     st.info("Upload an **IDM Excel (.xlsx)** or paste a **Raw Request JSON / XML** in the sidebar to begin.")
     st.stop()
 
-# Show live execution monitor (with Force Cancel) whenever a job is active
-render_live_execution_monitor()
+# Show live execution monitor (with Force Cancel) ONLY while a job is actively running
+if st.session_state.get("active_job") is not None:
+    render_live_execution_monitor()
 
 # Show last completion/cancellation banner once
 if st.session_state.get("last_run_banner"):
