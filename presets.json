@@ -1,0 +1,22 @@
+{
+  "Custom": {
+    "base_url": "http://localhost:8080",
+    "verify_ssl": false,
+    "timeout_sec": 15
+  },
+  "DEV": {
+    "base_url": "https://esb-dev.cimbniaga.co.id",
+    "verify_ssl": false,
+    "timeout_sec": 20
+  },
+  "SIT": {
+    "base_url": "https://esb-sit.cimbniaga.co.id",
+    "verify_ssl": false,
+    "timeout_sec": 20
+  },
+  "UAT": {
+    "base_url": "https://esb-uat.cimbniaga.co.id",
+    "verify_ssl": true,
+    "timeout_sec": 25
+  }
+}
