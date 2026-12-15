@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from http import HTTPStatus
 import json
 import re
 import ssl
@@ -12,6 +13,27 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any, Callable
+
+
+def format_http_status(code: int) -> str:
+    """Format HTTP status code with reason phrase, e.g. 200 -> '200 OK', 401 -> '401 Unauthorized'."""
+    if not code:
+        return "0 Connection Error"
+    try:
+        return f"{code} {HTTPStatus(code).phrase}"
+    except ValueError:
+        return str(code)
+
+
+def _extract_xml_rquid(xml_str: str) -> str:
+    try:
+        root = ET.fromstring(xml_str)
+        for elem in root.iter():
+            if elem.tag.split("}", 1)[-1].lower() == "cimb_rquid":
+                return (elem.text or "").strip()
+    except Exception:
+        pass
+    return ""
 
 try:
     import requests
@@ -328,6 +350,12 @@ def execute_single_test(
         tc, actual_http, resp_body, output_rules=output_rules
     )
 
+    req_id_val = (
+        mut_hdrs.get("Request-ID", "")
+        if format_mode.upper() == "JSON"
+        else _extract_xml_rquid(mut_body)
+    )
+
     return ExecutionResult(
         case_id=tc.case_id,
         location=tc.location,
@@ -352,6 +380,7 @@ def execute_single_test(
         response_headers=resp_hdrs,
         response_body=resp_body,
         curl_command=curl_cmd,
+        request_id=req_id_val,
         mutation_diff=diff_str,
         schema_checks=schema_checks,
         field_order=tc.field_order,

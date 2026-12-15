@@ -32,7 +32,7 @@ from idm_engine.models import (
     TestCaseSpec,
     preset_name_for_pattern,
 )
-from idm_engine.runner import RunJob, execute_single_test
+from idm_engine.runner import RunJob, execute_single_test, format_http_status
 from idm_engine.spec_reader import load_idm_workbook, synthesize_json_from_rules
 from idm_engine.xml_analyzer import analyze_raw_xml
 
@@ -552,8 +552,8 @@ except Exception as exc:
 
 if bundle.format_mode == "JSON":
     effective_headers["Content-Type"] = effective_headers.get("Content-Type", "application/json")
-    if cimb_apikey_val:
-        effective_headers["CIMB-APIKey"] = cimb_apikey_val
+    if cimb_apikey_val.strip():
+        effective_headers["CIMB-APIKey"] = cimb_apikey_val.strip()
     effective_headers["CIMB-Timestamp"] = get_cimb_timestamp()
 else:
     effective_headers["Content-Type"] = effective_headers.get("Content-Type", "application/xml")
@@ -654,14 +654,12 @@ with tab_results:
         pass_cnt = sum(1 for r in results if r.result == "SUCCESS")
         fail_cnt = total_cnt - pass_cnt
         pass_rate = (pass_cnt / total_cnt * 100.0) if total_cnt else 0.0
-        avg_lat = round(sum(r.latency_ms for r in results) / total_cnt, 1) if total_cnt else 0.0
 
-        k1, k2, k3, k4, k5 = st.columns(5)
+        k1, k2, k3, k4 = st.columns(4)
         k1.metric("Total", total_cnt)
         k2.metric("Success", pass_cnt)
         k3.metric("Fail", fail_cnt)
         k4.metric("Pass Rate", f"{pass_rate:.1f}%")
-        k5.metric("Avg Latency", f"{avg_lat} ms")
 
         act1, act2, _ = st.columns([1.2, 1.8, 1.6])
         with act1:
@@ -734,14 +732,15 @@ with tab_results:
                     "Case #": r.case_id,
                     "Location": r.location,
                     "Field Name": r.field_name,
+                    "Scenario Type": "🟢 Positive" if r.scenario_type == "Positive" else "🔴 Negative",
                     "Test Case": r.test_case,
                     "Changes": r.mutation_diff,
                     "Exp HTTP": r.expected_http_status,
                     "Exp Code": r.expected_status_code,
-                    "Act HTTP": r.actual_http_status,
+                    "Act HTTP": format_http_status(r.actual_http_status),
                     "Act Code": r.actual_status_code or "-",
-                    "Latency (ms)": r.latency_ms,
                     "Result": "✅ SUCCESS" if r.result == "SUCCESS" else "❌ FAIL",
+                    "RequestId": r.request_id,
                     "Notes": r.notes,
                 }
                 for r in filtered
@@ -804,9 +803,9 @@ with tab_results:
                         st.rerun()
 
             a1, a2, a3 = st.columns(3)
-            a1.metric("HTTP Status", f"Actual: {selected_result.actual_http_status}", f"Expected: {selected_result.expected_http_status}", delta_color="off")
+            a1.metric("HTTP Status", format_http_status(selected_result.actual_http_status), f"Expected: {selected_result.expected_http_status}", delta_color="off")
             a2.metric("Status Code", f"Actual: {selected_result.actual_status_code or '-'}", f"Expected: {selected_result.expected_status_code}", delta_color="off")
-            a3.metric("Latency", f"{selected_result.latency_ms} ms", selected_result.notes, delta_color="off")
+            a3.metric("RequestId", selected_result.request_id or "-", selected_result.notes, delta_color="off")
 
             req_col, resp_col = st.columns(2)
             with req_col:
@@ -821,7 +820,7 @@ with tab_results:
 
             with resp_col:
                 st.markdown("#### 📥 Actual Response")
-                st.markdown(f"**HTTP {selected_result.actual_http_status}** • `{selected_result.latency_ms} ms`")
+                st.markdown(f"**{format_http_status(selected_result.actual_http_status)}**")
                 with st.expander("Response Headers", expanded=False):
                     st.code(json.dumps(selected_result.response_headers, indent=2), language="json")
                 resp_fmt, resp_lang = pretty_body(selected_result.response_body)

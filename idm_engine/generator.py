@@ -584,11 +584,11 @@ def build_mutated_request(
             body_obj = {}
 
         if tc.mutation_type == "positive":
-            return headers, json.dumps(body_obj, indent=2), "-", "Valid Base Payload"
+            return headers, json.dumps(body_obj, ensure_ascii=False), "-", "Valid Base Payload"
 
         if tc.mutation_type == "positive_mandatory_only":
             stripped = strip_optional_fields_json(body_obj, all_rules or [])
-            return headers, json.dumps(stripped, indent=2), "All Fields", "Optional Fields Stripped"
+            return headers, json.dumps(stripped, ensure_ascii=False), "All Fields", "Optional Fields Stripped"
 
         if tc.mutation_type == "header_protocol":
             orig = ""
@@ -613,12 +613,12 @@ def build_mutated_request(
                 orig = repr(headers.get("Content-Type", ""))
                 headers["Content-Type"] = "application/xml"
                 mut = "'application/xml'"
-            return headers, json.dumps(body_obj, indent=2), orig, mut
+            return headers, json.dumps(body_obj, ensure_ascii=False), orig, mut
 
         mutated_obj, orig_p, mut_p = mutate_json_by_path(
             body_obj, tc.target_path, tc.mutation_type, rule
         )
-        return headers, json.dumps(mutated_obj, indent=2), orig_p, mut_p
+        return headers, json.dumps(mutated_obj, ensure_ascii=False), orig_p, mut_p
 
     # XML Mode
     xml_body = base_body

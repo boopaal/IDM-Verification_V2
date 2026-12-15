@@ -11,6 +11,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from .models import ExecutionResult
+from .runner import format_http_status
 
 WIB_TZ = timezone(timedelta(hours=7))
 
@@ -25,6 +26,24 @@ def build_report_filename(
     safe_svc = re.sub(r"[^A-Za-z0-9._-]+", "_", (service_name or "IDMService").strip()).strip("_") or "IDMService"
     fmt = (format_mode or "JSON").strip().upper()
     return f"{safe_svc}_{dt.strftime('%Y%m%d')}_{dt.strftime('%H%M%S')}_{fmt}.xlsx"
+
+
+def _format_single_line_body(raw_body: str) -> str:
+    s = (raw_body or "").strip()
+    if not s:
+        return ""
+    if s.startswith("{") or s.startswith("["):
+        try:
+            return json.dumps(json.loads(s), ensure_ascii=False)
+        except Exception:
+            pass
+    return re.sub(r"\s+", " ", s)
+
+
+def _format_request_cell(r: ExecutionResult) -> str:
+    hdrs_line = json.dumps(r.request_headers, ensure_ascii=False)
+    body_line = _format_single_line_body(r.request_body)
+    return f"Method: {r.request_method}\nURL: {r.request_url}\nHeaders: {hdrs_line}\nBody: {body_line}"
 
 
 def build_excel_report(
@@ -64,20 +83,19 @@ def build_excel_report(
     # ----------------------------------------------------------------------- #
     ws_sum = wb.active
     ws_sum.title = "Summary"
-    ws_sum.merge_cells("A1:E1")
+    ws_sum.merge_cells("A1:D1")
     ws_sum["A1"] = f"IDM Verification Report — {svc} ({fmt})"
     ws_sum["A1"].font = title_font
-    ws_sum.merge_cells("A2:E2")
+    ws_sum.merge_cells("A2:D2")
     ws_sum["A2"] = f"Date: {date_str} | Time: {time_str} WIB | Format: {fmt} | Target: {url_display}"
     ws_sum["A2"].font = subtitle_font
 
     total = len(results)
     passed = sum(1 for r in results if r.result == "SUCCESS")
     failed = total - passed
-    avg_ms = round(sum(r.latency_ms for r in results) / total, 1) if total else 0.0
     pass_rate = f"{(passed / total * 100):.1f}%" if total else "0.0%"
 
-    sum_headers = ["Total TestCase", "Success", "Fail", "Pass Rate", "Avg Latency (ms)"]
+    sum_headers = ["Total TestCase", "Success", "Fail", "Pass Rate"]
     for col_idx, text in enumerate(sum_headers, start=1):
         c = ws_sum.cell(4, col_idx, text)
         c.fill = hdr_fill
@@ -85,7 +103,7 @@ def build_excel_report(
         c.alignment = center
         c.border = hdr_border
         ws_sum.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = 20
-    for col_idx, val in enumerate([total, passed, failed, pass_rate, avg_ms], start=1):
+    for col_idx, val in enumerate([total, passed, failed, pass_rate], start=1):
         c = ws_sum.cell(5, col_idx, val)
         c.alignment = center
 
@@ -100,7 +118,7 @@ def build_excel_report(
     ws_det["A2"] = f"Date: {date_str} | Time: {time_str} WIB | Format: {fmt} | Target: {url_display}"
     ws_det["A2"].font = subtitle_font
 
-    # Row 4: Group headers & vertically merged single columns
+    # Cols 1..7 (A..G)
     left_cols = ["No", "Location", "Field Name", "Target Path", "Scenario Type", "Test Case", "Changes"]
     for col_idx, label in enumerate(left_cols, start=1):
         ws_det.merge_cells(start_row=4, start_column=col_idx, end_row=5, end_column=col_idx)
@@ -127,25 +145,25 @@ def build_excel_report(
         c.alignment = center
         c.border = hdr_border
 
-    # Actual group: cols 11..16 (K..P)
-    ws_det.merge_cells(start_row=4, start_column=11, end_row=4, end_column=16)
+    # Actual group: cols 11..15 (K..O)
+    ws_det.merge_cells(start_row=4, start_column=11, end_row=4, end_column=15)
     c_act = ws_det.cell(4, 11, "Actual")
     c_act.fill = act_fill
     c_act.font = hdr_font
     c_act.alignment = center
-    for ci in range(11, 17):
+    for ci in range(11, 16):
         ws_det.cell(4, ci).fill = act_fill
         ws_det.cell(4, ci).border = hdr_border
-    for offset, sub in enumerate(["HTTP", "Code", "Desc", "Latency (ms)", "Request", "Response"]):
+    for offset, sub in enumerate(["HTTP", "Code", "Desc", "Request", "Response"]):
         c = ws_det.cell(5, 11 + offset, sub)
         c.fill = act_fill
         c.font = hdr_font
         c.alignment = center
         c.border = hdr_border
 
-    # Rightmost columns: Result (17 / Q) & Notes (18 / R)
-    for offset, label in enumerate(["Result", "Notes"]):
-        col_idx = 17 + offset
+    # Rightmost columns: Result (16 / P), RequestId (17 / Q), Notes (18 / R)
+    for offset, label in enumerate(["Result", "RequestId", "Notes"]):
+        col_idx = 16 + offset
         ws_det.merge_cells(start_row=4, start_column=col_idx, end_row=5, end_column=col_idx)
         c = ws_det.cell(4, col_idx, label)
         c.fill = hdr_fill
@@ -159,15 +177,6 @@ def build_excel_report(
 
     # Data rows starting at row 6
     for idx, r in enumerate(results, start=1):
-        req_dump = json.dumps(
-            {
-                "url": r.request_url,
-                "method": r.request_method,
-                "headers": r.request_headers,
-                "body": r.request_body,
-            },
-            indent=2,
-        )
         row_vals = [
             idx,
             r.location,
@@ -179,20 +188,31 @@ def build_excel_report(
             r.expected_http_status,
             r.expected_status_code,
             r.expected_status_desc,
-            r.actual_http_status,
+            format_http_status(r.actual_http_status),
             r.actual_status_code,
             r.actual_status_desc,
-            r.latency_ms,
-            req_dump[:32000],
-            r.response_body[:32000],
+            _format_request_cell(r)[:32000],
+            _format_single_line_body(r.response_body)[:32000],
             r.result,
+            r.request_id,
             r.notes,
         ]
         row_num = 5 + idx
         for col_idx, val in enumerate(row_vals, start=1):
             ws_det.cell(row_num, col_idx, val)
 
-        res_cell = ws_det.cell(row_num, 17)
+        # Color Scenario Type (col 5): Positive = Green, Negative = Red
+        scen_cell = ws_det.cell(row_num, 5)
+        scen_cell.alignment = center
+        if (r.scenario_type or "").strip().lower() == "positive":
+            scen_cell.fill = pass_fill
+            scen_cell.font = pass_font
+        else:
+            scen_cell.fill = fail_fill
+            scen_cell.font = fail_font
+
+        # Color Result (col 16): SUCCESS = Green, FAIL = Red
+        res_cell = ws_det.cell(row_num, 16)
         res_cell.alignment = center
         if r.result == "SUCCESS":
             res_cell.fill = pass_fill
@@ -201,10 +221,10 @@ def build_excel_report(
             res_cell.fill = fail_fill
             res_cell.font = fail_font
 
-        for col_idx in (7, 10, 13, 15, 16, 18):
+        for col_idx in (7, 10, 13, 14, 15, 18):
             ws_det.cell(row_num, col_idx).alignment = wrap_top
 
-    widths = [6, 10, 22, 32, 12, 34, 34, 18, 12, 28, 12, 12, 28, 13, 46, 46, 12, 34]
+    widths = [6, 10, 22, 32, 13, 34, 34, 18, 12, 28, 18, 12, 28, 48, 48, 12, 24, 34]
     for col_idx, w in enumerate(widths, start=1):
         ws_det.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = w
     ws_det.freeze_panes = "A6"

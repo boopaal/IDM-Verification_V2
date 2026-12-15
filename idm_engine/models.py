@@ -181,6 +181,7 @@ class ExecutionResult:
     response_headers: dict[str, str]
     response_body: str
     curl_command: str
+    request_id: str = ""
     mutation_diff: str = ""
     schema_checks: list[SchemaCheckItem] = dc_field(default_factory=list)
     field_order: int = 0

@@ -104,6 +104,8 @@ class TestIDMEngine(unittest.TestCase):
             request_id_cfg=rid_cfg,
         )
         self.assertRegex(hdrs["Request-ID"], r"^QA-LOG-\d{3}$")
+        # Request body must be single-line (no newlines)
+        self.assertNotIn("\n", body_str)
         mutated = json.loads(body_str)
         self.assertEqual(len(mutated["system"]["id"]), 6)
         self.assertEqual(mutated["customer"]["id"], "CUST99")
@@ -232,8 +234,16 @@ class TestIDMEngine(unittest.TestCase):
         self.assertEqual(ws["G4"].value, "Changes")
         self.assertEqual(ws["H4"].value, "Expected")
         self.assertEqual(ws["K4"].value, "Actual")
-        self.assertEqual(ws["Q4"].value, "Result")
+        # Actual sub-headers: HTTP, Code, Desc, Request, Response (no Latency)
+        self.assertEqual([ws.cell(5, c).value for c in range(11, 16)], ["HTTP", "Code", "Desc", "Request", "Response"])
+        # Rightmost: Result, RequestId, Notes
+        self.assertEqual(ws["P4"].value, "Result")
+        self.assertEqual(ws["Q4"].value, "RequestId")
         self.assertEqual(ws["R4"].value, "Notes")
+        # Check Actual HTTP has phrase, body has no escaped \" and Scenario Type has fill color
+        self.assertIn(" ", str(ws["K6"].value))
+        self.assertNotIn('\\"', str(ws["N6"].value))
+        self.assertIn(ws["E6"].fill.start_color.rgb, ("00E2EFDA", "00FCE4D6", "FFE2EFDA", "FFFCE4D6"))
         wb.close()
 
 
